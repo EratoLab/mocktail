@@ -17,7 +17,7 @@ mod status;
 pub use status::{Code, StatusCode};
 pub mod prelude {
     pub use crate::{
-        body::Body,
+        body::{Body, BodyAction},
         headers::Headers,
         matchers::*,
         mock::Mock,

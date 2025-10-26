@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 use bytes::Bytes;
 
 use crate::{
-    body::Body,
+    body::{Body, BodyAction},
     headers::{HeaderName, HeaderValue, Headers},
     response::Response,
     status::StatusCode,
@@ -148,6 +148,34 @@ impl Then {
     pub fn pb_stream(self, messages: impl IntoIterator<Item = impl prost::Message>) -> Self {
         self.update(|r| {
             r.body = Body::pb_stream(messages);
+        });
+        self
+    }
+
+    /// Raw bytes streaming body with delays between chunks.
+    pub fn bytes_stream_with_delays(self, actions: impl IntoIterator<Item = BodyAction>) -> Self {
+        self.update(|r| {
+            r.body = Body::bytes_stream_with_delays(actions);
+        });
+        self
+    }
+
+    /// Newline delimited JSON streaming body with delays between chunks.
+    pub fn json_lines_stream_with_delays(
+        self,
+        actions: impl IntoIterator<Item = BodyAction>,
+    ) -> Self {
+        self.update(|r| {
+            r.headers.insert("content-type", "application/x-ndjson");
+            r.body = Body::json_lines_stream_with_delays(actions);
+        });
+        self
+    }
+
+    /// Protobuf streaming body with delays between chunks.
+    pub fn pb_stream_with_delays(self, actions: impl IntoIterator<Item = BodyAction>) -> Self {
+        self.update(|r| {
+            r.body = Body::pb_stream_with_delays(actions);
         });
         self
     }

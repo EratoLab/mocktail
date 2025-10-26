@@ -3,9 +3,11 @@ use std::collections::{vec_deque, VecDeque};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::body::BodyAction;
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BufList {
-    bufs: VecDeque<Bytes>,
+    bufs: VecDeque<BodyAction>,
 }
 
 impl BufList {
@@ -21,11 +23,11 @@ impl BufList {
         self.bufs.len()
     }
 
-    pub fn push(&mut self, buf: Bytes) {
-        self.bufs.push_back(buf);
+    pub fn push(&mut self, action: BodyAction) {
+        self.bufs.push_back(action);
     }
 
-    pub fn pop(&mut self) -> Option<Bytes> {
+    pub fn pop(&mut self) -> Option<BodyAction> {
         self.bufs.pop_front()
     }
 
@@ -33,30 +35,49 @@ impl BufList {
         self.copy_to_bytes(self.remaining())
     }
 
-    pub fn iter(&self) -> vec_deque::Iter<'_, Bytes> {
+    pub fn iter(&self) -> vec_deque::Iter<'_, BodyAction> {
         self.bufs.iter()
     }
 }
 
 impl Buf for BufList {
     fn remaining(&self) -> usize {
-        self.bufs.iter().map(|buf| buf.remaining()).sum()
+        self.bufs
+            .iter()
+            .filter_map(|action| match action {
+                BodyAction::Bytes(buf) => Some(buf.remaining()),
+                BodyAction::Delay(_) => None,
+            })
+            .sum()
     }
 
     fn chunk(&self) -> &[u8] {
-        self.bufs.front().map(Buf::chunk).unwrap_or_default()
+        self.bufs
+            .iter()
+            .find_map(|action| match action {
+                BodyAction::Bytes(buf) => Some(buf.chunk()),
+                BodyAction::Delay(_) => None,
+            })
+            .unwrap_or_default()
     }
 
     fn advance(&mut self, mut cnt: usize) {
         while cnt > 0 {
             let front = &mut self.bufs[0];
-            let rem = front.remaining();
-            if rem > cnt {
-                front.advance(cnt);
-                return;
-            } else {
-                front.advance(rem);
-                cnt -= rem;
+            match front {
+                BodyAction::Bytes(buf) => {
+                    let rem = buf.remaining();
+                    if rem > cnt {
+                        buf.advance(cnt);
+                        return;
+                    } else {
+                        buf.advance(rem);
+                        cnt -= rem;
+                    }
+                }
+                BodyAction::Delay(_) => {
+                    // Skip delays when advancing
+                }
             }
             self.bufs.pop_front();
         }
@@ -67,23 +88,30 @@ impl Buf for BufList {
             return 0;
         }
         let mut vecs = 0;
-        for buf in &self.bufs {
-            vecs += buf.chunks_vectored(&mut dst[vecs..]);
-            if vecs == dst.len() {
-                break;
+        for action in &self.bufs {
+            if let BodyAction::Bytes(buf) = action {
+                vecs += buf.chunks_vectored(&mut dst[vecs..]);
+                if vecs == dst.len() {
+                    break;
+                }
             }
         }
         vecs
     }
 
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        // Skip any leading delays
+        while matches!(self.bufs.front(), Some(BodyAction::Delay(_))) {
+            self.bufs.pop_front();
+        }
+
         match self.bufs.front_mut() {
-            Some(front) if front.remaining() == len => {
+            Some(BodyAction::Bytes(front)) if front.remaining() == len => {
                 let b = front.copy_to_bytes(len);
                 self.bufs.pop_front();
                 b
             }
-            Some(front) if front.remaining() > len => front.copy_to_bytes(len),
+            Some(BodyAction::Bytes(front)) if front.remaining() > len => front.copy_to_bytes(len),
             _ => {
                 let rem = self.remaining();
                 let mut buf = BytesMut::with_capacity(len);
@@ -99,7 +127,7 @@ impl Buf for BufList {
 }
 
 impl IntoIterator for BufList {
-    type Item = Bytes;
+    type Item = BodyAction;
 
     type IntoIter = vec_deque::IntoIter<Self::Item>;
 
@@ -108,9 +136,19 @@ impl IntoIterator for BufList {
     }
 }
 
+impl FromIterator<BodyAction> for BufList {
+    fn from_iter<T: IntoIterator<Item = BodyAction>>(iter: T) -> Self {
+        let bufs = iter.into_iter().collect::<VecDeque<_>>();
+        Self { bufs }
+    }
+}
+
 impl FromIterator<Bytes> for BufList {
     fn from_iter<T: IntoIterator<Item = Bytes>>(iter: T) -> Self {
-        let bufs = iter.into_iter().collect::<VecDeque<_>>();
+        let bufs = iter
+            .into_iter()
+            .map(BodyAction::Bytes)
+            .collect::<VecDeque<_>>();
         Self { bufs }
     }
 }
@@ -118,7 +156,7 @@ impl FromIterator<Bytes> for BufList {
 impl From<Bytes> for BufList {
     fn from(value: Bytes) -> Self {
         let mut bufs = BufList::new();
-        bufs.push(value);
+        bufs.push(BodyAction::Bytes(value));
         bufs
     }
 }
@@ -126,7 +164,7 @@ impl From<Bytes> for BufList {
 impl From<Vec<u8>> for BufList {
     fn from(value: Vec<u8>) -> Self {
         let mut bufs = BufList::new();
-        bufs.push(value.into());
+        bufs.push(BodyAction::Bytes(value.into()));
         bufs
     }
 }

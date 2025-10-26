@@ -17,6 +17,7 @@ mocktail is a **minimal** crate for mocking HTTP and gRPC servers in Rust, with 
 - Mocks HTTP and gRPC servers
 - Mocks defined in Rust using a simple, ergonomic API
 - Provides first-class support for streaming
+- Supports delayed streaming responses to simulate slow networks or rate-limited APIs
 - Supports gRPC unary, client-streaming, server-streaming, and bidirectional-streaming methods
 - Match requests to mock responses using built-in matchers or custom matchers
 - Fully asynchronous
@@ -89,6 +90,42 @@ mocktail is a **minimal** crate for mocking HTTP and gRPC servers in Rust, with 
 3. See the [book](https://ibm.github.io/mocktail/) and [examples](/mocktail-tests/tests/examples) in the `mocktail-tests` crate.
 
 # Examples
+
+## Delayed Streaming
+You can simulate slow networks or rate-limited APIs by adding delays between response chunks:
+
+```rust
+use mocktail::prelude::*;
+use std::time::Duration;
+
+#[tokio::test]
+async fn test_delayed_streaming() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mocks = MockSet::new();
+    
+    // Create a mock with delays between chunks
+    mocks.mock(|when, then| {
+        when.get().path("/slow-api");
+        then.bytes_stream_with_delays([
+            BodyAction::Bytes("chunk1\n".into()),
+            BodyAction::Delay(Duration::from_millis(100)),
+            BodyAction::Bytes("chunk2\n".into()),
+            BodyAction::Delay(Duration::from_millis(100)),
+            BodyAction::Bytes("chunk3\n".into()),
+        ]);
+    });
+    
+    let server = MockServer::new_http("test").with_mocks(mocks);
+    server.start().await?;
+    
+    // The response will stream chunks with the specified delays
+    let response = reqwest::get(server.url("/slow-api")).await?;
+    // ... process streamed response
+    
+    Ok(())
+}
+```
+
+## More Examples
 See [examples](/mocktail-tests/tests/examples) in the `mocktail-tests` crate.
 
 # Related projects

@@ -72,19 +72,57 @@ impl Service<http::Request<Incoming>> for HttpMockService {
                 if let Some(mock) = mock {
                     debug!("mock found, sending response");
                     let response = mock.response;
-                    let mut body = response.body().clone().as_bytes();
-                    if response.is_error() {
-                        if let Some(message) = response.message() {
-                            body = Bytes::copy_from_slice(message.as_bytes());
+
+                    // Check if response should be streamed (has multiple chunks or delays)
+                    let should_stream = response.body().iter().count() > 1;
+
+                    if should_stream {
+                        // Stream the response
+                        let (response_tx, response_rx) =
+                            mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+                        let response_stream = ReceiverStream::new(response_rx);
+                        let response_body = BoxBody::new(StreamBody::new(response_stream));
+                        let status = response.status().as_http();
+                        let mut res = http::Response::builder()
+                            .status(status)
+                            .body(response_body)
+                            .unwrap();
+                        *res.headers_mut() = response.headers.clone().into();
+
+                        // Spawn task to stream response
+                        tokio::spawn(async move {
+                            let is_error = response.is_error();
+                            let error_message = response.message().map(|s| s.to_string());
+                            let mut response_body = response.body;
+
+                            while let Some(chunk) = response_body.next().await {
+                                let _ = response_tx.send(Ok(Frame::data(chunk))).await;
+                            }
+                            if is_error {
+                                let message = error_message
+                                    .map(|s| Bytes::copy_from_slice(s.as_bytes()))
+                                    .unwrap_or_default();
+                                let _ = response_tx.send(Ok(Frame::data(message))).await;
+                            }
+                        });
+
+                        Ok(res)
+                    } else {
+                        // Use unary response
+                        let mut body = response.body().clone().as_bytes();
+                        if response.is_error() {
+                            if let Some(message) = response.message() {
+                                body = Bytes::copy_from_slice(message.as_bytes());
+                            }
                         }
+                        let status = response.status().as_http();
+                        let mut res = http::Response::builder()
+                            .status(status)
+                            .body(full(body))
+                            .unwrap();
+                        *res.headers_mut() = response.headers.into();
+                        Ok(res)
                     }
-                    let status = response.status().as_http();
-                    let mut res = http::Response::builder()
-                        .status(status)
-                        .body(full(body))
-                        .unwrap();
-                    *res.headers_mut() = response.headers.into();
-                    Ok(res)
                 } else {
                     debug!(?request, "no mocks found, sending error");
                     Ok(http::Response::builder()

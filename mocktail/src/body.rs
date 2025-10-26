@@ -1,5 +1,8 @@
 //! Mock body
-use std::{collections::vec_deque, convert::Infallible, pin::Pin, task::Poll};
+use std::{
+    collections::vec_deque, convert::Infallible, future::Future, pin::Pin, task::Poll,
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes};
 use futures::Stream;
@@ -10,10 +13,20 @@ use crate::ext::MessageExt;
 mod buf_list;
 use buf_list::BufList;
 
+/// An action that can be part of a body stream - either data or a delay.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BodyAction {
+    /// A chunk of bytes to send
+    Bytes(Bytes),
+    /// A delay before sending the next chunk
+    Delay(Duration),
+}
+
 /// The body of a mock request or response.
-#[derive(Default, Debug, Clone)]
+#[derive(Debug)]
 pub struct Body {
     bufs: BufList,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Body {
@@ -25,19 +38,25 @@ impl Body {
     /// Creates a raw bytes body.
     pub fn bytes(body: impl Into<Bytes>) -> Self {
         let bytes: Bytes = body.into();
-        Self { bufs: bytes.into() }
+        Self {
+            bufs: bytes.into(),
+            delay: None,
+        }
     }
 
     /// Creates a raw bytes streaming body.
     pub fn bytes_stream(messages: impl IntoIterator<Item = impl Into<Bytes>>) -> Self {
         let bufs = messages.into_iter().map(|msg| msg.into()).collect();
-        Self { bufs }
+        Self { bufs, delay: None }
     }
 
     /// Creates a JSON body.
     pub fn json(body: impl serde::Serialize) -> Self {
         let bytes = serde_json::to_vec(&body).unwrap();
-        Self { bufs: bytes.into() }
+        Self {
+            bufs: bytes.into(),
+            delay: None,
+        }
     }
 
     /// Creates a newline delimited JSON streaming body.
@@ -47,22 +66,54 @@ impl Body {
             .map(|msg| {
                 let mut bytes = serde_json::to_vec(&msg).unwrap();
                 bytes.push(b'\n');
-                bytes.into()
+                Bytes::from(bytes)
             })
             .collect();
-        Self { bufs }
+        Self { bufs, delay: None }
     }
 
     /// Creates a protobuf body.
     pub fn pb(body: impl prost::Message) -> Self {
         let bytes = body.to_bytes();
-        Self { bufs: bytes.into() }
+        Self {
+            bufs: bytes.into(),
+            delay: None,
+        }
     }
 
     /// Creates a protobuf streaming body.
     pub fn pb_stream(messages: impl IntoIterator<Item = impl prost::Message>) -> Self {
         let bufs = messages.into_iter().map(|msg| msg.to_bytes()).collect();
-        Self { bufs }
+        Self { bufs, delay: None }
+    }
+
+    /// Creates a raw bytes streaming body with support for delays between chunks.
+    pub fn bytes_stream_with_delays(actions: impl IntoIterator<Item = BodyAction>) -> Self {
+        let bufs: BufList = actions.into_iter().collect();
+        Self { bufs, delay: None }
+    }
+
+    /// Creates a newline delimited JSON streaming body with support for delays between chunks.
+    pub fn json_lines_stream_with_delays(actions: impl IntoIterator<Item = BodyAction>) -> Self {
+        let bufs = actions
+            .into_iter()
+            .map(|action| match action {
+                BodyAction::Bytes(bytes) => {
+                    // Parse as JSON, re-serialize, and add newline
+                    let mut vec = bytes.to_vec();
+                    vec.push(b'\n');
+                    BodyAction::Bytes(Bytes::from(vec))
+                }
+                BodyAction::Delay(d) => BodyAction::Delay(d),
+            })
+            .collect();
+        Self { bufs, delay: None }
+    }
+
+    /// Creates a protobuf streaming body with support for delays between chunks.
+    pub fn pb_stream_with_delays(actions: impl IntoIterator<Item = BodyAction>) -> Self {
+        let bufs = actions.into_iter().collect();
+        Self { bufs, delay: None }
     }
 
     /// Returns true if empty.
@@ -79,8 +130,26 @@ impl Body {
         self.bufs.as_bytes()
     }
 
-    pub fn iter(&self) -> vec_deque::Iter<'_, Bytes> {
+    pub fn iter(&self) -> vec_deque::Iter<'_, BodyAction> {
         self.bufs.iter()
+    }
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            bufs: BufList::default(),
+            delay: None,
+        }
+    }
+}
+
+impl Clone for Body {
+    fn clone(&self) -> Self {
+        Self {
+            bufs: self.bufs.clone(),
+            delay: None, // Don't clone the delay state
+        }
     }
 }
 
@@ -88,6 +157,7 @@ impl PartialEq for Body {
     fn eq(&self, other: &Self) -> bool {
         // We want to compare the merged bytes from all bufs
         // as the request body will be buffered chunks.
+        // We ignore the delay field for comparison.
         // TODO: figure out a better approach with less overhead?
         self.bufs.clone().as_bytes() == other.bufs.clone().as_bytes()
     }
@@ -112,12 +182,38 @@ impl Stream for Body {
 
     fn poll_next(
         mut self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(data) = self.bufs.pop() {
-            Poll::Ready(Some(data))
-        } else {
-            Poll::Ready(None)
+        loop {
+            // Check if we're currently waiting on a delay
+            if let Some(mut sleep) = self.delay.take() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        // Delay completed, continue to next action
+                    }
+                    Poll::Pending => {
+                        // Still waiting, put the sleep back
+                        self.delay = Some(sleep);
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            // Get the next action
+            match self.bufs.pop() {
+                Some(BodyAction::Bytes(data)) => {
+                    return Poll::Ready(Some(data));
+                }
+                Some(BodyAction::Delay(duration)) => {
+                    // Start a new delay
+                    let sleep = Box::pin(tokio::time::sleep(duration));
+                    self.delay = Some(sleep);
+                    // Loop back to poll the delay
+                }
+                None => {
+                    return Poll::Ready(None);
+                }
+            }
         }
     }
 }
@@ -128,13 +224,39 @@ impl http_body::Body for Body {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(data) = self.bufs.pop() {
-            let frame = Frame::data(data);
-            Poll::Ready(Some(Ok(frame)))
-        } else {
-            Poll::Ready(None)
+        loop {
+            // Check if we're currently waiting on a delay
+            if let Some(mut sleep) = self.delay.take() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        // Delay completed, continue to next action
+                    }
+                    Poll::Pending => {
+                        // Still waiting, put the sleep back
+                        self.delay = Some(sleep);
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            // Get the next action
+            match self.bufs.pop() {
+                Some(BodyAction::Bytes(data)) => {
+                    let frame = Frame::data(data);
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                Some(BodyAction::Delay(duration)) => {
+                    // Start a new delay
+                    let sleep = Box::pin(tokio::time::sleep(duration));
+                    self.delay = Some(sleep);
+                    // Loop back to poll the delay
+                }
+                None => {
+                    return Poll::Ready(None);
+                }
+            }
         }
     }
 }
@@ -142,5 +264,17 @@ impl http_body::Body for Body {
 impl From<Bytes> for Body {
     fn from(value: Bytes) -> Self {
         Self::bytes(value)
+    }
+}
+
+impl From<Bytes> for BodyAction {
+    fn from(value: Bytes) -> Self {
+        BodyAction::Bytes(value)
+    }
+}
+
+impl From<Duration> for BodyAction {
+    fn from(value: Duration) -> Self {
+        BodyAction::Delay(value)
     }
 }
